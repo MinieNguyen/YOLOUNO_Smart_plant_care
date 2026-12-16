@@ -1,0 +1,7 @@
+#pragma once
+
+static const float scaler_mean[9] = {1865.59035f, 1864.08583f, -1.50452131f, 29.9903263f, 29.9932094f, 0.00288311564f, 75.1230397f, 75.1146534f, -0.00838632123f};
+static const float scaler_scale[9] = {383.160899f, 384.361569f, 48.0161308f, 3.16969745f, 3.20569009f, 0.813548715f, 9.4314658f, 9.5394909f, 2.42380032f};
+
+static const float target_mean[9] = {1860.93498f, 30.0036156f, 75.0770676f};
+static const float target_scale[9] = {383.763725f, 3.19842432f, 9.51051125f};
