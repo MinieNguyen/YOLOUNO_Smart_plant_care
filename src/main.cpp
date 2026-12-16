@@ -23,7 +23,7 @@ bool ota_started = false;
 size_t ota_expected_size = 0;
 size_t ota_received_size = 0;
 unsigned long ota_chunk_index = 0;
-const char* FIRMWARE_VERSION = "1.0.0";
+const char* FIRMWARE_VERSION = "1.0.1";
 
 WiFiClient espClient;
 PubSubClient client(espClient);
