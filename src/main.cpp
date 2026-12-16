@@ -18,12 +18,18 @@
 #define NEO_PIN 45
 #define LED_COUNT 1 
 
+#define LED_AI_R     9
+#define LED_AI_B     8
+#define LED_SOIL_G   7
+#define LED_TEMP_R   6
+#define LED_HUM_B    5
+
 // OTA
 bool ota_started = false;
 size_t ota_expected_size = 0;
 size_t ota_received_size = 0;
 unsigned long ota_chunk_index = 0;
-const char* FIRMWARE_VERSION = "1.0.1";
+const char* FIRMWARE_VERSION = "1.0.2";
 
 WiFiClient espClient;
 PubSubClient client(espClient);
@@ -155,6 +161,42 @@ void neo_blinky(void *pvParameters) {
 
             vTaskDelay(pdMS_TO_TICKS(100));
         }
+    }
+}
+
+void alarm_rgb_task(void *pvParameters) {
+    pinMode(LED_AI_R, OUTPUT);
+    pinMode(LED_AI_B, OUTPUT);
+    pinMode(LED_SOIL_G, OUTPUT);
+    pinMode(LED_TEMP_R, OUTPUT);
+    pinMode(LED_HUM_B, OUTPUT);
+
+    digitalWrite(LED_AI_R, LOW);
+    digitalWrite(LED_AI_B, LOW);
+    digitalWrite(LED_SOIL_G, LOW);
+    digitalWrite(LED_TEMP_R, LOW);
+    digitalWrite(LED_HUM_B, LOW);
+
+    bool active[4];
+    while (1) {
+        xSemaphoreTake(alarmMutex, portMAX_DELAY);
+        memcpy(active, alarm_status, sizeof(active));
+        xSemaphoreGive(alarmMutex);
+
+        // AI: Tim (Do + Xanh duong)
+        digitalWrite(LED_AI_R, active[0] ? HIGH : LOW);
+        digitalWrite(LED_AI_B, active[0] ? HIGH : LOW);
+
+        // SOIL: Xanh la
+        digitalWrite(LED_SOIL_G, active[1] ? HIGH : LOW);
+
+        // TEMP: Do
+        digitalWrite(LED_TEMP_R, active[2] ? HIGH : LOW);
+
+        // HUM: Xanh duong
+        digitalWrite(LED_HUM_B, active[3] ? HIGH : LOW);
+
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 
@@ -389,8 +431,8 @@ void setup() {
   Serial.print("ESP32 IP: ");
   Serial.println(WiFi.localIP());
 
-  //xTaskCreate(led_blinky, "LED Control", 2048, NULL, 2, NULL);
   xTaskCreate(neo_blinky, "NEO Control", 2048, NULL, 2, NULL);
+  xTaskCreate(alarm_rgb_task, "Alarm RGB", 2048, NULL, 2, NULL);
   xTaskCreate(temp_humi_soil_monitor, "TEMP and HUMI", 4096, NULL, 2, NULL);
   xTaskCreate(main_server_task, "Main Server", 8192, NULL, 3, NULL);
   xTaskCreate(mqtt_task, "MQTT Task", 8192, NULL, 2, NULL);
