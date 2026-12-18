@@ -1097,11 +1097,6 @@ void handleSensors(){
     json += "\"wifi\":\"" + wifi + "\"";
     json += "}";
     server.send(200, "application/json", json);
-    Serial.printf(
-    "[WEB SENSOR] mode=%s | pump=%s\n",
-    pumpAutoMode ? "AUTO" : "MANUAL",
-    pumpState ? "ON" : "OFF"
-);
 }
 
 // ========== WiFi ==========
@@ -1112,7 +1107,6 @@ void setupServer() {
     server.on("/mode", HTTP_GET, handleMode);
 
     server.begin();
-    Serial.println("[SERVER] WebServer started!");
 }
 
 void connectToWiFi() {
@@ -1123,7 +1117,6 @@ void connectToWiFi() {
 
 // ========== Main task ==========
 void main_server_task(void *pvParameters) {
-    Serial.println("[SERVER] Starting WebServer...");
     WiFi.mode(WIFI_STA);
     connectToWiFi();
 
@@ -1134,18 +1127,12 @@ void main_server_task(void *pvParameters) {
         if (WiFi.status() == WL_CONNECTED) {
             if (!isWifiConnected) {
                 isWifiConnected = true;
-                Serial.println("[WIFI] Connected!");
-                Serial.print("[WIFI] IP: ");
-                Serial.println(WiFi.localIP());
             }
 
             // Chỉ khởi động WebServer một lần
             if (!serverStarted) {
                 setupServer();
                 serverStarted = true;
-                Serial.println("[SERVER] WebServer started!");
-                Serial.print("[SERVER] Open: http://");
-                Serial.println(WiFi.localIP());
             }
             // Xử lý HTTP request
             server.handleClient();
@@ -1165,7 +1152,6 @@ void main_server_task(void *pvParameters) {
                 WiFi.reconnect();
             }
         }
-
         pump_update();
         pumpState = pump_get_state();
         vTaskDelay(pdMS_TO_TICKS(20));

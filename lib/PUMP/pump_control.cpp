@@ -1,9 +1,9 @@
 #include "pump_control.h"
 
-#define PUMP_CH1_PIN 7  // D4
-#define PUMP_CH2_PIN 6   // D3
+#define PUMP_CH1_PIN 6  // D4
+#define PUMP_CH2_PIN 7   // D3
 
-// Thời gian tưới: 5 giây
+// Giới hạn thời gian tưới: 35 giây
 #define PUMP_DURATION 35000UL
 
 #define PUMP_ON_LEVEL  HIGH
@@ -22,10 +22,6 @@ void pump_init() {
 
     pumpState[0] = false;
     pumpState[1] = false;
-
-    Serial.println("[PUMP] 2-channel module initialized");
-    Serial.println("[PUMP] CH1 OFF");
-    Serial.println("[PUMP] CH2 OFF");
 }
 
 // Điều khiển một kênh

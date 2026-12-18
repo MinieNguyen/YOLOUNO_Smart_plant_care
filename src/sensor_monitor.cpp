@@ -102,6 +102,7 @@ void temp_humi_soil_monitor(void *pvParameters){
                       glob_predicted_humidity,
                       glob_predicted_soil_percent,
                       glob_prediction_ready);
+        Serial.println("\n---------- Sensor Data ----------");
         Serial.print("Humidity: ");
         Serial.print(humidity);
         Serial.print("%  Temperature: ");
@@ -114,6 +115,7 @@ void temp_humi_soil_monitor(void *pvParameters){
         Serial.println("%");
         Serial.printf("TinyML samples: %u/24\n", tinyml_sample_count());
         if (glob_prediction_ready) {
+            Serial.printf("\n---------- TinyML Predict ----------\n");
             Serial.printf("Predicted temperature: %.2f C\n",
                           glob_predicted_temperature);   
             Serial.printf("Predicted humidity: %.2f %%\n",

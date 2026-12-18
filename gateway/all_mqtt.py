@@ -167,10 +167,7 @@ def update_pump_mode(auto_mode):
         return False
 
     try:
-        # set_mode() hiện tại không trả về True/False
         irrigation_auto.set_mode(auto_mode)
-
-        # Cập nhật trạng thái Gateway
         pump_auto = auto_mode
 
         # Gửi trạng thái xuống ESP32
