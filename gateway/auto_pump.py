@@ -21,6 +21,9 @@ class IrrigationController:
         self.manual_watering = False
         self.started_at = None
         self.stop_at = None
+
+        self.ack_timeout = 5
+        self.pending_since = None
         
 
     def set_mode(self, mode):
@@ -37,6 +40,7 @@ class IrrigationController:
         request_id = str(request_id or uuid.uuid4())
 
         self.pending_id = request_id
+        self.pending_since = time.monotonic()
 
         self.send_pump_command({
             "request_id": request_id,
@@ -117,3 +121,19 @@ class IrrigationController:
             and now - self.started_at >= self.max_pump_seconds
         ):
             self.send_command(False)
+
+    def check_ack_timeout(self):
+        if self.pending_id is None:
+            return None
+        if time.monotonic() - self.pending_since < self.ack_timeout:
+            return None
+
+        expired_id = self.pending_id
+        self.pending_id = None
+        self.manual_watering = False
+        self.stop_at = None
+
+        # Không rõ bơm đang bật hay tắt: coi như đang bật và gửi OFF
+        self.pump_state = True
+        self.send_command(False)
+        return expired_id

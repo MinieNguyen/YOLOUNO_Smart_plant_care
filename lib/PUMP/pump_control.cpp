@@ -1,10 +1,10 @@
 #include "pump_control.h"
 
-#define PUMP_CH1_PIN 10  // D4
-#define PUMP_CH2_PIN 9   // D3
+#define PUMP_CH1_PIN 7  // D4
+#define PUMP_CH2_PIN 6   // D3
 
 // Thời gian tưới: 5 giây
-#define PUMP_DURATION 5000UL
+#define PUMP_DURATION 35000UL
 
 #define PUMP_ON_LEVEL  HIGH
 #define PUMP_OFF_LEVEL LOW
@@ -72,7 +72,6 @@ void pump_update() {
         if (pumpState[i] &&
             now - pumpStartTime[i] >= PUMP_DURATION) {
             pump_set_channel(i + 1, false);
-            Serial.printf("[PUMP] CH%d AUTO OFF after 5 seconds\n", i + 1);
         }
     }
 }

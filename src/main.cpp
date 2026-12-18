@@ -18,22 +18,27 @@
 #define NEO_PIN 45
 #define LED_COUNT 1 
 
-#define LED_AI_R     9
-#define LED_AI_B     8
-#define LED_SOIL_G   7
-#define LED_TEMP_R   6
-#define LED_HUM_B    5
+#define LED_AI_R     18
+#define LED_AI_B     17
+#define LED_SOIL_G   10
+#define LED_TEMP_R   9
+#define LED_HUM_B    8
 
 // OTA
 bool ota_started = false;
 size_t ota_expected_size = 0;
 size_t ota_received_size = 0;
 unsigned long ota_chunk_index = 0;
+unsigned long ota_last_ms = 0;
 const char* FIRMWARE_VERSION = "1.0.2";
 
 WiFiClient espClient;
 PubSubClient client(espClient);
 
+bool pumpAutoMode = false;
+bool pumpState = false;
+QueueHandle_t webCmdQueue;
+volatile bool mqttReady = false;
 bool tinymlInit = false;
 unsigned long mqtt_message_id = 0;//db
 
@@ -123,13 +128,6 @@ void neo_blinky(void *pvParameters) {
         xSemaphoreTake(alarmMutex, portMAX_DELAY);
         memcpy(active, alarm_status, sizeof(active));
         xSemaphoreGive(alarmMutex);
-        Serial.printf(
-            "[NEO] AI=%d SOIL=%d TEMP=%d HUM=%d\n",
-            active[0],
-            active[1],
-            active[2],
-            active[3]
-        );
 
         bool found = false;
 
@@ -239,12 +237,20 @@ void publish_sensor_data()
     client.publish("plant/sensor", payload);
 }
 
-void publish_pump_ack(const char* status) {
-    char payload[64];
-    snprintf(payload, sizeof(payload), "{\"status\":\"%s\"}", status);
-    if (client.publish("plant/pump/ack", payload)) 
-        Serial.println("Đã gửi pump ack");
-    else Serial.println("Gửi pump ack thất bại");
+void publish_pump_ack(const char* requestId, bool success, bool pump) {
+    JsonDocument doc;
+
+    doc["request_id"] = requestId;
+    doc["success"] = success;
+    doc["pump"] = pump;
+
+    char payload[256];
+    serializeJson(doc, payload, sizeof(payload));
+
+    if (client.publish("plant/pump/ack", payload)) {
+        Serial.println("[MQTT] Pump ACK sent:");
+        Serial.println(payload);
+    } else Serial.println("[MQTT] Pump ACK failed");
 }
 
 void callback(char* topic, byte* payload, unsigned int length) {
@@ -271,6 +277,15 @@ void callback(char* topic, byte* payload, unsigned int length) {
             publish_ota_ack("ERROR", "Update.begin failed");
             return;
         }
+        const char* md5 = doc["md5"] | "";
+        if (!Update.setMD5(md5)) {
+            Update.abort();
+            publish_ota_ack("ERROR", "Invalid MD5");
+            return;
+        }
+        pump_set1(false);
+        pumpState = false;
+        ota_last_ms = millis();
         ota_expected_size = firmware_size;
         ota_received_size = 0;
         ota_chunk_index = 0;
@@ -291,6 +306,7 @@ void callback(char* topic, byte* payload, unsigned int length) {
             publish_ota_ack("ERROR", "Firmware write failed");
             return;
         }
+        ota_last_ms = millis();
         ota_received_size += written;
         ota_chunk_index++;
         publish_ota_ack("CHUNK_OK", "Chunk received");
@@ -320,21 +336,65 @@ void callback(char* topic, byte* payload, unsigned int length) {
     } else if (strcmp(topic, "plant/pump/cmd") == 0) {
         JsonDocument doc;
         DeserializationError error = deserializeJson(doc, payload, length);
+
         if (error) {
             Serial.print("[MQTT] Pump JSON error: ");
             Serial.println(error.c_str());
-            publish_pump_ack("ERROR");
+            publish_pump_ack("", false, pumpState);
             return;
         }
+
         if (!doc["pump"].is<bool>()) {
             Serial.println("[MQTT] Invalid pump command");
-            publish_pump_ack("ERROR");
+            publish_pump_ack("", false, pumpState);
             return;
         }
+
         bool pump = doc["pump"].as<bool>();
         pump_set1(pump);
-        publish_pump_ack(pump ? "ON" : "OFF");
+        pumpState = pump;
+        const char* requestId = doc["request_id"] | "";
+        if (ota_started) {
+            publish_pump_ack(requestId, false, pumpState);
+            return;
+        }
+        publish_pump_ack(requestId, true, pumpState);
 
+        Serial.printf("[MQTT] Pump command executed: %s\n", pumpState ? "ON" : "OFF");
+
+    } else if (strcmp(topic, "plant/pump/mode/status") == 0) {
+        JsonDocument doc;
+
+        DeserializationError error =
+            deserializeJson(doc, payload, length);
+
+        if (error) {
+            Serial.printf(
+                "[MQTT] Mode status JSON error: %s\n",
+                error.c_str()
+            );
+            return;
+        }
+
+        const char* mode = doc["mode"] | "";
+
+        if (strcmp(mode, "AUTO") == 0) {
+            pumpAutoMode = true;
+        }
+        else if (strcmp(mode, "MANUAL") == 0) {
+            pumpAutoMode = false;
+        }
+        else {
+            Serial.printf("[MQTT] Invalid mode status: %s\n", mode);
+            return;
+        }
+
+        Serial.printf(
+            "[MQTT RX] Mode confirmed by Gateway: %s\n",
+            pumpAutoMode ? "AUTO" : "MANUAL"
+        );
+    
+    
     } else if (String(topic) == "plant/alarm/status") {
         JsonDocument doc;
         DeserializationError error = deserializeJson(doc, payload, length);
@@ -363,7 +423,11 @@ void callback(char* topic, byte* payload, unsigned int length) {
 bool reconnectMQTT(){
     if (client.connect("YOLOUNO")){
         Serial.println("[MQTT] Connected!");
+        client.subscribe("plant/ota/start");
+        client.subscribe("plant/ota/chunk");
+        client.subscribe("plant/ota/end");
         client.subscribe("plant/pump/cmd");
+        client.subscribe("plant/pump/mode/status");
         client.subscribe("plant/alarm/status");
         return true;
     } 
@@ -377,6 +441,12 @@ void mqtt_task(void *pvParameters) {
     const unsigned long reconnectInterval = 5000;
     const unsigned long publishInterval = 5000;
     while (true) {
+        if (ota_started && millis() - ota_last_ms > 30000) {
+            Update.abort();
+            ota_started = false;
+            Serial.println("[OTA] Timeout");
+        }
+        mqttReady = WiFi.status() == WL_CONNECTED && client.connected();
         unsigned long now = millis();
         if (WiFi.status() != WL_CONNECTED) {
             isWifiConnected = false;
@@ -393,6 +463,10 @@ void mqtt_task(void *pvParameters) {
             continue;
         }
         client.loop();
+        WebCmd cmd;
+        while (xQueueReceive(webCmdQueue, &cmd, 0) == pdTRUE) {
+            client.publish(cmd.topic, cmd.payload);
+        }
         if (now - lastPublish >= publishInterval) {
             lastPublish = now;
             publish_sensor_data();
@@ -430,6 +504,8 @@ void setup() {
   Serial.printf("WiFi connected: %s\n", WiFi.status() == WL_CONNECTED ? "YES" : "NO");
   Serial.print("ESP32 IP: ");
   Serial.println(WiFi.localIP());
+
+  webCmdQueue = xQueueCreate(5, sizeof(WebCmd));
 
   xTaskCreate(neo_blinky, "NEO Control", 2048, NULL, 2, NULL);
   xTaskCreate(alarm_rgb_task, "Alarm RGB", 2048, NULL, 2, NULL);
