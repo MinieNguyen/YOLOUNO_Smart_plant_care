@@ -7,14 +7,21 @@
 #include "credential.h"
 #include "global.h"
 #include "pump_control.h"
+#include <ArduinoJson.h>
+#include <PubSubClient.h>
+
+// MQTT client được khai báo trong main.cpp
+extern PubSubClient client;
+extern bool pumpAutoMode;
+extern bool pumpState;
 
 // alarm_status order: AI, SOIL, TEMP, HUM
 extern bool alarm_status[4];
 extern SemaphoreHandle_t alarmMutex;
 
-static bool webWateringActive = false;
-static unsigned long webPumpStopAt = 0;
-volatile bool webAutoMode = true;
+//static bool webWateringActive = false;
+//static unsigned long webPumpStopAt = 0;
+//volatile bool webAutoMode = false;
 
 WebServer server(80);
 
@@ -471,6 +478,9 @@ footer { text-align:center; color:var(--muted); font-size:11px; padding:20px; }
 let historyData = [];
 let currentMode = 'AUTO';
 let isUpdating = false;
+let modePending = false;
+let pumpPending = false;
+let requestedMode = 'AUTO';
 
 async function refreshData() {
     if (isUpdating) return;
@@ -553,10 +563,24 @@ async function refreshData() {
         wateringBtn.innerText = pump === 'ON' && remaining > 0
             ? '💧 WATERING (' + remaining + 's)' : '💧 WATERING';
 
-        // Control mode
-        currentMode = d.control_mode || 'AUTO';
+        if (d.control_mode === 'AUTO' || d.control_mode === 'MANUAL') {
+            currentMode = d.control_mode;
+        }
 
         document.getElementById('modeStatus').innerText = currentMode;
+
+        // Gateway đã xác nhận đúng mode yêu cầu thì kết thúc trạng thái chờ.
+        if (modePending && currentMode === requestedMode) {
+            modePending = false;
+            document.getElementById('controlNote').innerText =
+                'Đã xác nhận chế độ ' + currentMode;
+        }
+
+        if (pump === 'ON') {
+            pumpPending = false;
+        }
+
+        updateModeUI();
         updateModeUI();
 
         // Wi-Fi
@@ -611,14 +635,33 @@ function updateModeUI() {
         isAuto ? 'btn-idle' : 'btn-active';
 
     const wateringBtn = document.getElementById('wateringBtn');
-    if (wateringBtn) wateringBtn.disabled = isAuto || wateringBtn.dataset.running === 'true';
+    const pumpIsRunning = wateringBtn.dataset.running === 'true';
 
-    document.getElementById('controlNote').innerText = isAuto
-        ? 'Chế độ AUTO: máy bơm được điều khiển tự động.'
-        : 'Chế độ MANUAL: nhấn WATERING để tưới trong 5 giây; bơm tự tắt.';
+    // Khóa nút khi AUTO, đang chờ đổi mode,
+    // đang chờ lệnh bơm hoặc bơm đã chạy.
+    wateringBtn.disabled =
+        isAuto || modePending || pumpPending || pumpIsRunning;
+
+    if (modePending) {
+        document.getElementById('controlNote').innerText =
+            'Đang chờ Gateway xác nhận chế độ ' + requestedMode;
+    } else {
+        document.getElementById('controlNote').innerText = isAuto
+            ? 'Chế độ AUTO: máy bơm được điều khiển tự động.'
+            : 'Chế độ MANUAL: nhấn WATERING để tưới trong 5 giây.';
+    }
 }
 
 async function setMode(mode) {
+    if (modePending) return;
+
+    requestedMode = mode;
+    modePending = true;
+    updateModeUI();
+
+    document.getElementById('controlNote').innerText =
+        'Đang gửi yêu cầu ' + mode + ' đến Gateway...';
+
     try {
         const response = await fetch(
             '/mode?mode=' + encodeURIComponent(mode),
@@ -631,44 +674,94 @@ async function setMode(mode) {
             throw new Error(result.error || 'Mode error');
         }
 
-        currentMode = result.control_mode;
+        document.getElementById('controlNote').innerText =
+            'Đã gửi yêu cầu ' + mode + '. Đang chờ xác nhận MQTT...';
 
-        document.getElementById('modeStatus').innerText = currentMode;
-        updateModeUI();
+        // Poll để đợi ESP32 nhận mode/status từ Gateway.
+        let attempts = 0;
 
-        console.log('[MODE]', currentMode);
+        const checkMode = setInterval(async () => {
+            attempts++;
+            await refreshData();
+
+            if (!modePending || attempts >= 10) {
+                clearInterval(checkMode);
+
+                if (modePending) {
+                    modePending = false;
+                    updateModeUI();
+                    document.getElementById('controlNote').innerText =
+                        'Chưa nhận được xác nhận từ Gateway. Hãy kiểm tra MQTT.';
+                }
+            }
+        }, 500);
 
     } catch (error) {
         console.error('[MODE ERROR]', error);
-        alert('Không thể thay đổi chế độ điều khiển.');
+        modePending = false;
+        updateModeUI();
+        alert('Không thể gửi yêu cầu đổi chế độ: ' + error.message);
     }
 }
 
 async function setPump() {
-    if (currentMode !== 'MANUAL') {
-        alert('Hãy chuyển sang MANUAL trước khi tưới.');
+    if (currentMode !== 'MANUAL' || modePending || pumpPending) {
         return;
     }
+
     const wateringBtn = document.getElementById('wateringBtn');
+
     wateringBtn.disabled = true;
+    pumpPending = true;
+    updateModeUI();
+
     try {
         const response = await fetch('/pump?state=ON', {
-            method: 'GET', cache: 'no-store'
+            method: 'GET',
+            cache: 'no-store'
         });
+
         const result = await response.json();
-        if (!response.ok) throw new Error(result.error || 'Pump error');
-        document.getElementById('pumpStatus').innerText = result.pump;
-        document.getElementById('pumpStatus').className =
-            'status-value ' + (result.pump === 'ON' ? 'status-on' : 'status-off');
-        document.getElementById('pumpNote').innerText = 'Watering · tự tắt sau 5 giây';
-        wateringBtn.dataset.running = 'true';
-        wateringBtn.innerText = '💧 WATERING (5s)';
-        console.log('[WATERING] Started for 5 seconds');
+
+        if (!response.ok) {
+            throw new Error(result.error || 'Pump error');
+        }
+
+        document.getElementById('pumpNote').innerText =
+            'Đã gửi yêu cầu. Đang chờ Gateway và ESP32 xác nhận...';
+
+        wateringBtn.innerText = '💧 WAITING...';
+
+        setTimeout(refreshData, 500);
+
     } catch (error) {
         console.error('[WATERING ERROR]', error);
-        alert('Không thể gửi lệnh tưới.');
+
+        pumpPending = false;
         wateringBtn.disabled = false;
+        wateringBtn.innerText = '💧 WATERING';
+
+        updateModeUI();
+        alert('Không thể gửi lệnh tưới: ' + error.message);
     }
+    let attempts = 0;
+
+    const checkPump = setInterval(async () => {
+        attempts++;
+        await refreshData();
+
+        if (!pumpPending || attempts >= 10) {
+            clearInterval(checkPump);
+
+            if (pumpPending) {
+                pumpPending = false;
+                updateModeUI();
+
+                document.getElementById('pumpNote').innerText =
+                    'Chưa nhận được xác nhận bơm. Kiểm tra Gateway/ESP32.';
+            }
+        }
+    }, 500);
 }
 
 function setAlarmCard(id, isAlarm) {
@@ -890,60 +983,75 @@ String settingsPage(){
 }
 
 // ========== Handlers ==========
+static bool queueWebCmd(const char* topic, const char* payload) {
+    WebCmd cmd = {};
+    strlcpy(cmd.topic, topic, sizeof(cmd.topic));
+    strlcpy(cmd.payload, payload, sizeof(cmd.payload));
+    return xQueueSend(webCmdQueue, &cmd, 0) == pdTRUE;
+}
+
+bool publishWebMode(const char* mode) {
+    char payload[32];
+    snprintf(payload, sizeof(payload), "{\"mode\":\"%s\"}", mode);
+    return queueWebCmd("plant/pump/mode/cmd", payload);
+}
+
+bool publishWebPump(bool state) {
+    return queueWebCmd("plant/pump/web_cmd",
+                       state ? "{\"pump\":true}" : "{\"pump\":false}");
+}
+
 void handleRoot() { server.send(200, "text/html", mainPage()); }
 
 void handleMode() {
     String mode = server.arg("mode");
-    if (mode == "AUTO") {
-        webAutoMode = true;
-        if (webWateringActive) {
-            pump_set1(false);
-            webWateringActive = false;
-            webPumpStopAt = 0;
-        }
-    }
-    else if (mode == "MANUAL") webAutoMode = false;
-    else {
+    Serial.printf("[WEB] Mode request: %s\n", mode.c_str());
+    if (mode != "AUTO" && mode != "MANUAL") {
         server.send(400, "application/json", "{\"error\":\"Invalid mode\"}");
         return;
     }
-    String json = "{\"control_mode\":\"";
-    json += webAutoMode ? "AUTO" : "MANUAL";
-    json += "\"}";
-    Serial.printf("[WEB] Control mode: %s\n", webAutoMode ? "AUTO" : "MANUAL");
-    server.send(200, "application/json", json);
+    if (!mqttReady) {
+        server.send(503, "application/json", "{\"error\":\"MQTT disconnected\"}");
+        return;
+    }
+    if (!publishWebMode(mode.c_str())) {
+        server.send(503, "application/json", "{\"error\":\"Cannot publish mode request\"}");
+        return;
+    }
+    Serial.printf("[WEB] Waiting for Gateway confirmation. Current mode: %s\n", pumpAutoMode ? "AUTO" : "MANUAL");
+    server.send(202, "application/json", "{\"accepted\":true,\"message\":\"Waiting for Gateway\"}");
 }
 
 void handlePump() {
-    if (webAutoMode) {
-        server.send(403, "application/json",
-                    "{\"error\":\"Pump control disabled in AUTO mode\"}");
+    String state = server.arg("state");
+    Serial.printf("[WEB] Pump request: %s | Current mode: %s\n",
+        state.c_str(),
+        pumpAutoMode ? "AUTO" : "MANUAL"
+    );
+
+    if (!mqttReady) {
+        server.send(503, "application/json", "{\"error\":\"MQTT disconnected\"}");
         return;
     }
 
-    String state = server.arg("state");
-    if (state == "ON") {
-        pump_set1(true);
-        webWateringActive = true;
-        webPumpStopAt = millis() + 5000UL;
-    } else if (state == "OFF") {
-        pump_set1(false);
-        webWateringActive = false;
-        webPumpStopAt = 0;
-    } else {
+    // Chặn điều khiển thủ công khi AUTO.
+    if (pumpAutoMode) {
+        Serial.println("[WEB] REJECTED: AUTO mode");
+        server.send(403, "application/json", "{\"error\":\"Pump control disabled in AUTO mode\"}");
+        return;
+    }
+    if (state != "ON" && state != "OFF") {
         server.send(400, "application/json", "{\"error\":\"Invalid pump state\"}");
         return;
     }
 
-    bool pumpState = pump_get_state();
-    String json = "{\"pump\":\"";
-    json += pumpState ? "ON" : "OFF";
-    json += "\",\"watering_remaining_ms\":";
-    json += webWateringActive ? String((unsigned long)(webPumpStopAt - millis())) : "0";
-    json += "}";
-    Serial.printf("[WEB] Pump: %s%s\n", pumpState ? "ON" : "OFF",
-                  webWateringActive ? " (5s timed watering)" : "");
-    server.send(200, "application/json", json);
+    bool requestedState = (state == "ON");
+    if (!publishWebPump(requestedState)) {
+        server.send(503, "application/json", "{\"error\":\"Cannot publish pump request\"}");
+        return;
+    }
+
+    server.send(202, "application/json", "{\"accepted\":true,\"message\":\"Waiting for pump ACK\"}");
 }
 
 void handleSensors(){
@@ -957,15 +1065,12 @@ void handleSensors(){
     } else if (alarmMutex == nullptr) {
         for (int i = 0; i < 4; ++i) alarmCopy[i] = alarm_status[i];
     }
-    unsigned long remaining = webWateringActive &&
-        (long)(webPumpStopAt - millis()) > 0
-        ? (unsigned long)(webPumpStopAt - millis()) : 0;
     String json = "{";
     json += "\"alarm_ai\":" + String(alarmCopy[0] ? "true" : "false") + ",";
     json += "\"alarm_soil\":" + String(alarmCopy[1] ? "true" : "false") + ",";
     json += "\"alarm_temp\":" + String(alarmCopy[2] ? "true" : "false") + ",";
     json += "\"alarm_hum\":" + String(alarmCopy[3] ? "true" : "false") + ",";
-    json += "\"watering_remaining_ms\":" + String(remaining) + ",";
+    json += "\"watering_remaining_ms\":0,";
     json += "\"temp\":" + String(glob_temperature, 1) + ",";
     json += "\"hum\":" + String(glob_humidity, 1) + ",";
     json += "\"soil_raw\":" + String(glob_soil_raw) + ",";
@@ -981,11 +1086,11 @@ void handleSensors(){
     json += "\"prediction_ready\":" +
             String(glob_prediction_ready ? "true" : "false") + ",";
     json += "\"pump\":\"";
-    json += pump_get_state() ? "ON" : "OFF";
+    json += pumpState ? "ON" : "OFF";
     json += "\",";
 
     json += "\"control_mode\":\"";
-    json += webAutoMode ? "AUTO" : "MANUAL";
+    json += pumpAutoMode ? "AUTO" : "MANUAL";
     json += "\",";
 
     json += "\"mode\":\"" + mode + "\",";
@@ -1002,42 +1107,53 @@ void setupServer() {
     server.on("/mode", HTTP_GET, handleMode);
 
     server.begin();
-    Serial.println("[SERVER] WebServer started!");
 }
 
 void connectToWiFi() {
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-    Serial.print("WebServer IP: ");
-    Serial.println(WiFi.localIP());
     Serial.println("[STA] Connecting to WiFi...");
 }
 
 // ========== Main task ==========
 void main_server_task(void *pvParameters) {
-    Serial.println("[SERVER] Starting WebServer...");
     WiFi.mode(WIFI_STA);
-    setupServer();
     connectToWiFi();
+
+    bool serverStarted = false;
+
     while (true) {
-        server.handleClient();
-        pump_update();
-        if (webWateringActive && !pump_get_state()) {
-            webWateringActive = false;
-            webPumpStopAt = 0;
-            Serial.println("[WEB] Watering completed - pump OFF");
-        }
+        // Kiểm tra WiFi
         if (WiFi.status() == WL_CONNECTED) {
             if (!isWifiConnected) {
                 isWifiConnected = true;
-                Serial.println("[WIFI] Connected!");
-                Serial.print("[WIFI] IP: ");
-                Serial.println(WiFi.localIP());
             }
+
+            // Chỉ khởi động WebServer một lần
+            if (!serverStarted) {
+                setupServer();
+                serverStarted = true;
+            }
+            // Xử lý HTTP request
+            server.handleClient();
         } else {
-            if (isWifiConnected) Serial.println("[WIFI] Disconnected!");
+            if (isWifiConnected) {
+                Serial.println("[WIFI] Disconnected!");
+            }
             isWifiConnected = false;
+
+            // Thử kết nối lại WiFi
+            static unsigned long lastReconnect = 0;
+
+            if (millis() - lastReconnect >= 10000) {
+                lastReconnect = millis();
+
+                Serial.println("[WIFI] Reconnecting...");
+                WiFi.reconnect();
+            }
         }
+        pump_update();
+        pumpState = pump_get_state();
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }

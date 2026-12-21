@@ -39,8 +39,9 @@ OTA_CHUNK_RESPONSE = "v2/fw/response/+/chunk/+"
 OTA_ATTR_REQUEST_ID = 9001
 
 class CoreIoTMQTT:
-    def __init__(self, on_rpc):
+    def __init__(self, on_rpc, on_ready=None):
         self.on_rpc = on_rpc
+        self.on_ready = on_ready
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=CLIENTID)
         self.client.username_pw_set(username=USERNAME, password=PASSWORD)
         self.client.on_connect = self._on_connect
@@ -57,6 +58,7 @@ class CoreIoTMQTT:
         self.ota_downloading = False
         self.ota_hash = None
         self.last_downloaded_version = None
+        self.on_firmware_ready = None
 
     def _on_connect(self, client, userdata, flags, reason_code, properties):
         if reason_code == 0:
@@ -68,6 +70,8 @@ class CoreIoTMQTT:
             print("Da subscribe RPC va OTA topics")
 
             self.request_firmware_attributes()
+            if self.on_ready:
+                self.on_ready()
         else:
             print("Loi ket noi CoreIoT:", reason_code)
 
@@ -293,6 +297,7 @@ class CoreIoTMQTT:
 
     def finish_firmware_download(self):
         try:
+            path = self.ota_file.name
             self.ota_file.flush()
             self.ota_file.close()
             self.ota_file = None
@@ -310,6 +315,8 @@ class CoreIoTMQTT:
             print("[OTA] SHA/MD5 verification: PASSED")
             self.publish_ota_state("VERIFIED")
             self.save_ota_state()
+            if self.on_firmware_ready:
+                self.on_firmware_ready(path, self.fw_info["fw_version"])
             self.last_downloaded_version = (self.fw_info["fw_version"])
             print("[OTA] Firmware saved successfully!")
             print("[OTA] Gateway da nhan firmware thanh cong.")
