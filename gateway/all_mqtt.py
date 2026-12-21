@@ -1,15 +1,17 @@
 import time
+import threading
 from gateway.model_gateway import load_model, predict_model
 from gateway.auto_pump import IrrigationController
 from gateway.mqtt_firmware import LocalMQTT
 from gateway.mqtt_coreiot import CoreIoTMQTT
+from gateway.ota_sender import OtaSender
 
 CHILD_DEVICE = "Smart_plant_care"
 
 local_mqtt = None
 cloud_mqtt = None
 
-irrigation_auto = False
+irrigation_auto = None
 pump_state = False
 pump_text = "OFF"
 pump_auto = False
@@ -152,6 +154,83 @@ def on_sensor_data(data):
         print(f"[COREIOT TX ERROR] {type(error).__name__}: {error}")
 
 # FLOW 2: COREIOT RPC -> ESP32
+
+def update_pump_mode(auto_mode):
+    global pump_auto
+
+    if type(auto_mode) is not bool:
+        print("[PUMP] Invalid mode value")
+        return False
+
+    if irrigation_auto is None or local_mqtt is None:
+        print("[PUMP] Controller or MQTT not ready")
+        return False
+
+    try:
+        irrigation_auto.set_mode(auto_mode)
+        pump_auto = auto_mode
+
+        # Gửi trạng thái xuống ESP32
+        local_mqtt.publish_mode_status(pump_auto)
+
+        # Đồng bộ trạng thái lên CoreIoT
+        if cloud_mqtt is not None:
+            cloud_mqtt.publish_telemetry({
+                "pump_auto": pump_auto,
+                "pump_mode": "AUTO" if pump_auto else "MANUAL"
+            })
+
+        print(
+            f"[PUMP] Mode synchronized: "
+            f"{'AUTO' if pump_auto else 'MANUAL'}"
+        )
+
+        return True
+
+    except Exception as e:
+        print("[PUMP] Update mode error:", e)
+        return False
+
+    
+def on_web_mode_request(data):
+    mode = data.get("mode") if isinstance(data, dict) else None
+
+    if mode not in ("AUTO", "MANUAL"):
+        print("[WEB] Invalid mode request")
+        return
+
+    success = update_pump_mode(mode == "AUTO")
+
+    if success:
+        print(f"[WEB] Mode changed to {mode}")
+
+def on_web_pump_request(data):
+    global pump_auto
+
+    if not isinstance(data, dict) or not isinstance(data.get("pump"), bool):
+        print("[WEB] Invalid pump request")
+        return
+
+    if pump_auto:
+        print("[WEB] Pump locked in AUTO mode")
+        return
+
+    if pending_pump_rpc:
+        print("[WEB] Pump busy")
+        return
+
+    request_id = f"WEB_{time.time_ns()}"
+
+    pending_pump_rpc[request_id] = {"source": "WEB"} 
+    if data["pump"]:
+        sent = irrigation_auto.manual_start(request_id)
+    else:
+        sent = irrigation_auto.send_command(False, request_id)
+
+    if not sent:
+        pending_pump_rpc.pop(request_id, None)
+        print("[WEB] Pump command could not be sent")
+
 def on_cloud_rpc(request_id, request):
     print("========== NHAN LENH COREIOT ==========")
     print(f"Request ID : {request_id}")
@@ -171,14 +250,19 @@ def on_cloud_rpc(request_id, request):
     # 2. Chuyen che do MANUAL / AUTO
     elif method == "setAutoPump":
         if not isinstance(params, bool):
-            cloud_mqtt.publish_rpc_response(request_id, {"success": False})
+            cloud_mqtt.publish_rpc_response(
+                request_id,
+                {"success": False, "message": "Invalid mode"}
+            )
             return
+        success = update_pump_mode(params)
+        cloud_mqtt.publish_rpc_response(request_id, {"success": success, "mode": "AUTO" if params else "MANUAL"})
 
-        pump_auto = params
-        irrigation_auto.set_mode(params)
-
-        cloud_mqtt.publish_rpc_response(request_id, {"success": True})
-        print(f"Auto Irrigation Mode: {'AUTO' if pump_auto else 'MANUAL'}")   
+        print(
+            f"[COREIOT] Mode change: "
+            f"{'AUTO' if params else 'MANUAL'} | "
+            f"Success: {success}"
+        )
 
     elif method == "setPump":
         if pump_auto:
@@ -199,7 +283,7 @@ def on_cloud_rpc(request_id, request):
             return
 
         request_id = str(request_id)
-        pending_pump_rpc[request_id] = True
+        pending_pump_rpc[request_id] = {"source": "CLOUD"}
 
         if params is True:
             sent = irrigation_auto.manual_start(request_id)
@@ -243,6 +327,14 @@ def on_cloud_rpc(request_id, request):
             request_id, {"success": False, "message": "Unknown method"})
 
 # FLOW 3: ESP32 ACK -> COREIOT RPC RESPONSE
+def publish_cloud_state():
+    cloud_mqtt.publish_telemetry({
+        "pump_auto": pump_auto,
+        "pump_mode": "AUTO" if pump_auto else "MANUAL",
+        "pump_state": pump_state,          
+        "pump_status": "ON" if pump_state else "OFF"
+    })
+
 def on_pump_ack(data):
     global pump_state
     global pump_text
@@ -264,33 +356,67 @@ def on_pump_ack(data):
     pump_text = "ON" if pump_state else "OFF"
     print(f"May bom: {'ON' if pump_state else 'OFF'}")
 
-    try:
-        cloud_mqtt.publish_telemetry({"pump_status": pump_text})
-        print("CoreIoT: Da gui pump_status len CoreIoT!")
-    except Exception as error:
-        print(f"[ERROR] Pump telemetry: {error}")
+    publish_cloud_state()
 
-    # Tra loi RPC dang cho
-    if request_id in pending_pump_rpc:
-        cloud_mqtt.publish_rpc_response(request_id, pump_state)
-        pending_pump_rpc.pop(request_id, None)
-        print(f"Da tra loi RPC ID={request_id}")
+    pending = pending_pump_rpc.get(request_id)
+
+    if pending is not None:
+        if isinstance(pending, dict) and pending.get("source") == "WEB":
+            print("[WEB] Pump command completed")
+            pending_pump_rpc.pop(request_id, None)
+
+        else:
+            cloud_mqtt.publish_rpc_response(request_id, pump_state)
+            pending_pump_rpc.pop(request_id, None)
+            print(f"Da tra loi RPC ID={request_id}")
+
+def sync_mode():
+    local_mqtt.publish_mode_status(pump_auto)
+
+def run_ota(path, version):
+    cloud_mqtt.publish_ota_state("UPDATING")
+    ok = ota.send(path, version)
+    cloud_mqtt.publish_ota_state("UPDATED" if ok else "FAILED")
+
+def start_ota(path, version):
+    threading.Thread(target=run_ota, args=(path, version), daemon=True).start()
 
 # START MQTT CONNECTIONS
-cloud_mqtt = CoreIoTMQTT(on_rpc=on_cloud_rpc)
-local_mqtt = LocalMQTT(on_sensor=on_sensor_data, on_pump_ack=on_pump_ack)
-irrigation_auto = IrrigationController(send_pump_command=local_mqtt.publish_pump_command)
+cloud_mqtt = CoreIoTMQTT(on_rpc=on_cloud_rpc, on_ready=publish_cloud_state)
+cloud_mqtt.on_firmware_ready = start_ota
+
+local_mqtt = LocalMQTT(
+    on_sensor=on_sensor_data,
+    on_pump_ack=on_pump_ack,
+    on_mode_request=on_web_mode_request,
+    on_web_pump_request=on_web_pump_request,
+    on_ready=sync_mode,
+    on_ota_ack=lambda data: ota.handle_ack(data)
+)
+
+ota = OtaSender(local_mqtt.client.publish)   # sau LocalMQTT
+
+irrigation_auto = IrrigationController(
+    send_pump_command=local_mqtt.publish_pump_command)
 
 def main():
     try:
         cloud_mqtt.connect()
         local_mqtt.connect()
+        time.sleep(2)                 
+        update_pump_mode(pump_auto) 
 
         print("Smart Plant Gateway is running!")
 
         while True:
             irrigation_auto.check_timeout()
             check_alarm_timeout()
+            expired_id = irrigation_auto.check_ack_timeout()
+            if expired_id:
+                info = pending_pump_rpc.pop(expired_id, None)
+                if info and info["source"] == "CLOUD":
+                    cloud_mqtt.publish_rpc_response(
+                        expired_id, {"success": False, "message": "ACK timeout"})
             time.sleep(0.05)
 
     except KeyboardInterrupt:
