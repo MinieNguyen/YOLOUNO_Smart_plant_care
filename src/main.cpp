@@ -24,7 +24,7 @@ size_t ota_expected_size = 0;
 size_t ota_received_size = 0;
 unsigned long ota_chunk_index = 0;
 unsigned long ota_last_ms = 0;
-const char* FIRMWARE_VERSION = "1.0.2";
+const char* FIRMWARE_VERSION = "1.0.1";
 
 WiFiClient espClient;
 PubSubClient client(espClient);
@@ -56,31 +56,6 @@ void publish_ota_ack(const char* status, const char* message = "") {
     client.publish("plant/ota/ack", payload);
 }
 
-#define SR_DATA  8
-#define SR_CLOCK 9
-#define SR_LATCH 10
-
-enum { Q_AI_R, Q_AI_B, Q_SOIL_G, Q_TEMP_R, Q_HUM_B };   
-
-static void shift_write(uint8_t value) {
-    digitalWrite(SR_LATCH, LOW);
-    shiftOut(SR_DATA, SR_CLOCK, MSBFIRST, value);
-    digitalWrite(SR_LATCH, HIGH);
-}
-
-static void set_alarm_leds(int index, bool on) {
-    uint8_t v = 0;
-    if (on) {
-        switch (index) {
-            case 0: v = (1 << Q_AI_R) | (1 << Q_AI_B); break;  // tim
-            case 1: v = 1 << Q_SOIL_G; break;
-            case 2: v = 1 << Q_TEMP_R; break;
-            case 3: v = 1 << Q_HUM_B;  break;
-        }
-    }
-    shift_write(v);
-}
-
 void neo_blinky(void *pvParameters) {
     Adafruit_NeoPixel strip(LED_COUNT, NEO_PIN, NEO_GRB + NEO_KHZ800);
 
@@ -88,11 +63,6 @@ void neo_blinky(void *pvParameters) {
     strip.setBrightness(50);
     strip.clear();
     strip.show();
-
-    pinMode(SR_DATA, OUTPUT);
-    pinMode(SR_CLOCK, OUTPUT);
-    pinMode(SR_LATCH, OUTPUT);
-    set_alarm_leds(-1, false);
 
     uint32_t colors[4] = {
         strip.Color(128, 0, 128), // AI: Tim
@@ -122,23 +92,15 @@ void neo_blinky(void *pvParameters) {
             }
         }
         if (found) {
-            alarm_display_index = current;
-            alarm_led_on = true;
-            set_alarm_leds(current, true);
             strip.setPixelColor(0, colors[current]);
             strip.show();
             vTaskDelay(pdMS_TO_TICKS(200));
 
-            alarm_led_on = false;
-            set_alarm_leds(current, false);
             strip.clear();
             strip.show();
             vTaskDelay(pdMS_TO_TICKS(1000));
         } else {
             current = -1;
-            alarm_display_index = -1;
-            alarm_led_on = false;
-            set_alarm_leds(-1, false);
             strip.clear();
             strip.show();
             vTaskDelay(pdMS_TO_TICKS(100));

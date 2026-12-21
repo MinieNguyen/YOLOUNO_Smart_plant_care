@@ -25,8 +25,9 @@ void lcd_show_data(float temperature, float humidity, int soildata,
         lcd.print("%");
 
         lcd.setCursor(0, 1);
-        lcd.print("Soil raw:");
+        lcd.print("Soil:");
         lcd.print(soildata);
+        lcd.print("%");
     } else {
         // Màn hình 2: Dữ liệu dự đoán sau 2 phút
         if (predictionReady) {

@@ -1,4 +1,3 @@
-"""Gia lap firmware ESP32: bom, mode, alarm, nut bam tren web. TAT ESP32 that khi chay."""
 import json
 import threading
 import paho.mqtt.client as mqtt

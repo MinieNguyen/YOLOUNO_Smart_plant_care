@@ -1,4 +1,5 @@
-"""Gui du lieu sensor + du doan. Trang thai bom lay tu ACK (sim_pump.py hoac ESP32 gui)."""
+"""Gui du lieu sensor + du doan. Khi bom ON (tu nut bam hoac AUTO), do am dat tang dan.
+Trang thai bom lay tu 'sim/pump/state' (sim_pump.py) va tu ACK (ESP32 that/gia lap)."""
 import csv
 import json
 import threading
@@ -10,12 +11,17 @@ from simulate import from_sensor as sensor
 LOCAL_BROKER, LOCAL_PORT = "localhost", 1883
 SENSOR_TOPIC = "plant/sensor"
 PUMP_ACK_TOPIC = "plant/pump/ack"
+SIM_STATE_TOPIC = "sim/pump/state"
 CLIENT_ID = "platformio_simulator"
 CSV_PATH = Path("dataset/sim_sensor.csv")  # KHONG dung vao plant_cleaned.csv
 FIELDS = ["timestamp", "soil_raw", "soil_percent", "temperature", "humidity"]
 
+# Bom chay: soil_raw giam (dat uot hon) moi giay. 60 raw/giay => tuoi 5 giay ~ +15% do am dat
+WATER_RAW_PER_SEC = 60
+
 pump_is_on = False
 forced_soil = None  # dat mot lan bang lenh "soil <phan tram>"
+lock = threading.Lock()  # bao ve sensor.soil_raw (luong tuoi va luong gui du lieu)
 
 def soil_raw_to_percent(raw):
     if not isinstance(raw, (int, float)):
@@ -41,16 +47,30 @@ def build_ai_payload(tiny):
 def on_connect(client, userdata, flags, reason_code, properties):
     if reason_code == 0:
         client.subscribe(PUMP_ACK_TOPIC, qos=1)
+        client.subscribe(SIM_STATE_TOPIC, qos=1)
         print("Sensor simulator da ket noi MQTT")
 
-def on_ack(client, userdata, msg):
+def on_message(client, userdata, msg):
     global pump_is_on
     try:
-        ack = json.loads(msg.payload.decode("utf-8"))
-        if ack.get("success") and isinstance(ack.get("pump"), bool):
-            pump_is_on = ack["pump"]
+        data = json.loads(msg.payload.decode("utf-8"))
+        if msg.topic == PUMP_ACK_TOPIC and not data.get("success"):
+            return
+        if isinstance(data.get("pump"), bool):
+            if data["pump"] != pump_is_on:
+                print("[BOM]", "ON" if data["pump"] else "OFF")
+            pump_is_on = data["pump"]
     except (ValueError, AttributeError) as e:
-        print("ACK khong hop le:", e)
+        print("Tin nhan khong hop le:", e)
+
+def watering_loop():
+    """Moi giay, neu bom dang chay thi tang do am dat (khong phu thuoc chu ky gui)."""
+    while True:
+        time.sleep(1)
+        if pump_is_on:
+            with lock:
+                raw = sensor.apply_watering(raw_drop=WATER_RAW_PER_SEC)
+            print(f"[WATERING] soil_raw={raw} ({soil_raw_to_percent(raw)}%)")
 
 def read_commands():
     global forced_soil
@@ -69,10 +89,11 @@ def main():
     global forced_soil
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=CLIENT_ID)
     client.on_connect = on_connect
-    client.on_message = on_ack
+    client.on_message = on_message
     client.connect(LOCAL_BROKER, LOCAL_PORT, 60)
     client.loop_start()
     threading.Thread(target=read_commands, daemon=True).start()
+    threading.Thread(target=watering_loop, daemon=True).start()
 
     CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
     new_file = not CSV_PATH.exists() or CSV_PATH.stat().st_size == 0
@@ -84,14 +105,12 @@ def main():
             if new_file:
                 writer.writeheader()
             while True:
-                if forced_soil is not None:
-                    sensor.soil_raw = sensor.SOIL_RAW_DRY - forced_soil / 100 * (
-                        sensor.SOIL_RAW_DRY - sensor.SOIL_RAW_WET)
-                    forced_soil = None
-                if pump_is_on:
-                    print("[WATERING] soil_raw:", sensor.apply_watering(raw_drop=300))
-
-                data = sensor.generate_sensor_data()
+                with lock:
+                    if forced_soil is not None:
+                        sensor.soil_raw = sensor.SOIL_RAW_DRY - forced_soil / 100 * (
+                            sensor.SOIL_RAW_DRY - sensor.SOIL_RAW_WET)
+                        forced_soil = None
+                    data = sensor.generate_sensor_data()
                 sensor_payload = build_sensor_payload(data)
                 ai_payload = build_ai_payload(sensor.run_fake_tinyml(data))
                 writer.writerow({k: sensor_payload[k] for k in FIELDS})
