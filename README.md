@@ -31,9 +31,8 @@ Sinh viên thực hiện: **Nguyễn Tâm Như – 2412545**
 9. [Tham số điều khiển](#9-tham-số-điều-khiển)
 10. [Cập nhật firmware OTA](#10-cập-nhật-firmware-ota)
 11. [Huấn luyện mô hình AI](#11-huấn-luyện-mô-hình-ai)
-12. [Chạy mô phỏng khi không có phần cứng](#12-chạy-mô-phỏng-khi-không-có-phần-cứng)
-13. [Xử lý sự cố](#13-xử-lý-sự-cố)
-14. [Giới hạn của đề tài](#14-giới-hạn-của-đề-tài)
+12. [Xử lý sự cố](#13-xử-lý-sự-cố)
+13. [Giới hạn của đề tài](#14-giới-hạn-của-đề-tài)
  
 ---
  
